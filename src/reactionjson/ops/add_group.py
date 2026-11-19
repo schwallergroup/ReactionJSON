@@ -19,9 +19,15 @@ _ORDER_MAP = {
     3: Chem.BondType.TRIPLE,
 }
 
+_ORDER_TO_INT = {v: k for k, v in _ORDER_MAP.items()}
+
 _ANCHOR_TAG = 999  # atom-map sentinel used to track the fragment's anchor
                    # across CombineMols + RemoveAtom (both of which can shift
                    # atom indices).
+
+
+def _radical_electrons(mol: Chem.Mol) -> int:
+    return sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
 
 
 def add_group(
@@ -48,6 +54,7 @@ def add_group(
         - a fragment map number collides with one already in `mol`, or uses the
           reserved internal sentinel
         - the resulting molecule fails sanitization (valence violation)
+        - the attachment leaves an unpaired electron the input did not have
     """
     if order not in _ORDER_MAP:
         raise ValueError(f"order must be 1, 2, or 3; got {order!r}")
@@ -120,11 +127,20 @@ def add_group(
         raise ValueError("internal error: lost track of anchor or dummy after combine")
 
     # Adjust implicit Hs. The main-mol endpoint gains `order` bonds (loses
-    # `order` Hs). The fragment anchor loses its bond to `*` (always single,
-    # since `*` is a dummy with no meaningful valence) and gains a bond of
-    # `order` — net valence change = order - 1. For order=1 the anchor is
-    # unchanged, which is critical: touching the H count on a [C@@H]-style
-    # anchor wipes the chiral reference frame.
+    # `order` Hs). The fragment anchor swaps its bond to `*` for a bond of
+    # `order` to the main molecule, so its valence changes by the difference
+    # between the two — not by `order - 1`. The `*` bond is usually single, but
+    # a fragment may write it double, which is the natural way to spell a
+    # double-bond attachment: `*=[CH2]` is a methylidene whose carbon already
+    # carries two hydrogens alongside a double bond. Assuming single there
+    # stripped a hydrogen the fragment never had to spare and returned a
+    # carbene, `[CH]=`, with no error raised: the SMILES parses, so nothing
+    # downstream noticed. `*=O` and `*=C` escaped it, the first having no
+    # explicit hydrogens to lose and the second none written down, which is why
+    # the fault showed only on bracketed anchors.
+    #
+    # When the two orders agree the anchor is left alone, which is also what
+    # keeps a [C@@H]-style anchor's chiral reference frame intact.
     main_atom = rw.GetAtomWithIdx(idx)
     n_expl = main_atom.GetNumExplicitHs()
     if n_expl >= order:
@@ -132,7 +148,9 @@ def add_group(
     elif n_expl > 0:
         main_atom.SetNumExplicitHs(0)
 
-    anchor_delta = order - 1
+    dummy_bond = frag.GetBondBetweenAtoms(dummy.GetIdx(), anchor_frag_idx)
+    frag_order = _ORDER_TO_INT.get(dummy_bond.GetBondType(), 1) if dummy_bond else 1
+    anchor_delta = order - frag_order
     if anchor_delta > 0:
         anchor_atom = rw.GetAtomWithIdx(anchor_combined_idx)
         n_expl = anchor_atom.GetNumExplicitHs()
@@ -155,6 +173,23 @@ def add_group(
             f"add_group(idx={idx}, {fragment_smiles!r}, order={order}) "
             f"produced an invalid molecule: {exc}"
         ) from exc
+
+    # Sanitization accepts an unpaired electron, so a fragment one hydrogen short
+    # sails through and the caller gets a radical where it asked for a group. The
+    # usual cause is a bracket atom written with a map number but no hydrogen
+    # count: `[C:36]` is a carbon with no implicit hydrogens, so `*[C:36](C)C`
+    # attaches an isopropyl radical rather than an isopropyl group. Nothing
+    # downstream can tell the difference — the SMILES parses and looks plausible —
+    # so it has to be caught here, where the fragment that caused it is in hand.
+    gained = _radical_electrons(new_mol) - _radical_electrons(mol)
+    if gained > 0:
+        raise ValueError(
+            f"add_group(idx={idx}, {fragment_smiles!r}, order={order}) produced a "
+            f"molecule with {gained} unpaired electron(s). A bracket atom carries "
+            f"only the hydrogens written inside it, so '[C:36]' means a carbon with "
+            f"none: write '[CH:36]' when the atom keeps a hydrogen, or drop the "
+            f"brackets and let them be implicit."
+        )
 
     Chem.AssignStereochemistry(new_mol, cleanIt=True, force=True)
     return new_mol
@@ -264,7 +299,56 @@ if __name__ == "__main__":
             out = add_group(m, 1, "*O", order=1)
             self.assertEqual(_canon(out), _canon(_smi("CC(C)(C)O")))
 
-        # 13. Attach a multi-atom fragment: methane + ethoxy
+        # 13b. A double-bond attachment written as such in the fragment keeps
+        #      the anchor's hydrogens. `*=[CH2]` is a methylidene: the carbon
+        #      carries two Hs and a double bond, and the group must arrive with
+        #      both. Subtracting one (as assuming a single `*` bond did) returns
+        #      the carbene `[CH]=`, which parses and sanitizes cleanly, so it
+        #      travelled silently into finished routes.
+        def test_double_bond_fragment_keeps_anchor_hydrogens(self):
+            m = _smi("CCO")  # propan-1-ol minus nothing; attach at C0
+            out = add_group(m, 0, "*=[CH2]", order=2)
+            self.assertEqual(
+                sum(a.GetNumRadicalElectrons() for a in out.GetAtoms()), 0,
+                f"gained a radical: {_canon(out)}")
+            self.assertEqual(_canon(out), _canon(_smi("C=CCO")))
+
+        # 13c. The unbracketed spelling must still give the same molecule.
+        def test_double_bond_fragment_unbracketed_matches(self):
+            m = _smi("CCO")
+            self.assertEqual(_canon(add_group(m, 0, "*=C", order=2)),
+                             _canon(add_group(m, 0, "*=[CH2]", order=2)))
+
+        # 13d. A fragment that writes a single `*` bond but asks for order=2
+        #      still loses one H from the anchor, as before.
+        def test_single_bond_fragment_with_order_two(self):
+            m = _smi("CCO")
+            out = add_group(m, 0, "*[CH3]", order=2)
+            self.assertEqual(_canon(out), _canon(_smi("C=CCO")))
+
+        # 13e. A bracket anchor with no hydrogen count attaches a radical, not
+        #      a group. `[C:36]` is a carbon with no implicit hydrogens, so the
+        #      isopropyl here arrives an electron short; it sanitizes cleanly and
+        #      used to be returned as if correct.
+        def test_bracket_anchor_without_hydrogens_rejected(self):
+            m = _smi("CCO")
+            with self.assertRaises(ValueError) as cm:
+                add_group(m, 0, "*[C:36](C)C")
+            self.assertIn("unpaired electron", str(cm.exception))
+
+        # 13f. The same fragment with the hydrogen written is accepted.
+        def test_bracket_anchor_with_hydrogen_accepted(self):
+            m = _smi("CCO")
+            out = add_group(m, 0, "*[CH:36](C)C")
+            self.assertEqual(_radical_electrons(out), 0)
+            # the fragment's map number is preserved by design, so compare
+            # the structure with the labels taken off
+            bare = Chem.Mol(out)
+            for a in bare.GetAtoms():
+                a.SetAtomMapNum(0)
+            self.assertEqual(_canon(bare), _canon(_smi("CC(C)CCO")))
+
+        # 14. Attach a multi-atom fragment: methane + ethoxy
         def test_ethoxy_on_methane(self):
             m = _smi("C")
             out = add_group(m, 0, "*OCC")
