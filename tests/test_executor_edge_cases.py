@@ -276,7 +276,7 @@ def test_radical_from_set_explicit_h_emits_warning_and_returns_result():
     assert res2 == res
 
 
-def test_multiple_radicals_and_lost_alkene_stereo_both_emit_warnings():
+def test_multiple_radicals_emit_warnings_while_adjacent_alkene_preserves_stereo():
     mapped_product = (
         "[CH3:1]/[CH:2]=[CH:3]/[C@@H:4]1[CH2:5][C@@H:6]2[N:7]([CH2:8][c:9]3[cH:10][cH:11]"
         "[cH:12][cH:13][cH:14]3)[C@H:15]([C:16](=[O:17])[O:18][CH3:19])[CH2:20][C@:21]23"
@@ -305,8 +305,8 @@ def test_multiple_radicals_and_lost_alkene_stereo_both_emit_warnings():
     assert "C:4 (1 rad)" in rad_warns[0]
     assert "C:5 (1 rad)" in rad_warns[0]
     assert "C:6 (1 rad)" in rad_warns[0]
-    # Adjacent C:2=C:3 lost its E geometry when set_bond_stereo ran on C:4=C:5
-    assert any("WARNING [bond_stereo]" in w and "C:2=C:3" in w for w in diag)
+    # Adjacent untouched C:2=C:3 preserves its E geometry across add_bond(4, 5)
+    assert not any("WARNING [bond_stereo]" in w and "C:2=C:3" in w for w in diag)
 
 
 def test_preexisting_radicals_and_transition_metals_do_not_warn():
@@ -1057,3 +1057,57 @@ def test_alkene_two_breaks_on_same_end_clears_stereo_and_symmetric_cleans_dirs()
     assert diag_sym == []
     assert "/" not in res_sym and "\\" not in res_sym
     assert _strip_naive(res_sym) == canonical("CC=C(C)C.Cl")
+
+
+@pytest.mark.parametrize(
+    "mapped,expected_raised,expected_diene_e",
+    [
+        ("[CH3:1]/[CH:2]=[CH:3]/[CH2:4][CH3:5]", "C/C=C/C=C", None),
+        ("[CH3:1]/[CH:2]=[CH:3]\\[CH2:4][CH3:5]", "C/C=C\\C=C", None),
+        ("[CH3:1]/[CH:2]=[CH:3]/[CH2:4][CH2:5][CH3:6]", "C/C=C/C=CC", "C/C=C/C=C/C"),
+        ("[CH3:1]/[CH:2]=[CH:3]\\[CH2:4][CH2:5][CH3:6]", "C/C=C\\C=CC", "C/C=C\\C=C\\C"),
+    ],
+)
+def test_bond_order_raise_next_to_ez_alkene_preserves_adjacent_geometry(
+    mapped, expected_raised, expected_diene_e
+):
+    # Raising allylic C4-C5 -> C4=C5 must NOT wipe E/Z on untouched C2=C3
+    res, err, diag = apply_ops_with_warnings(
+        [{"op": "add_bond", "map_a": 4, "map_b": 5}],
+        mapped,
+    )
+    assert err is None, err
+    assert canonical(res) == canonical(expected_raised)
+    assert not any("C:2=C:3" in w for w in diag)
+
+    if expected_diene_e is not None:
+        res2, err2, diag2 = apply_ops_with_warnings(
+            [
+                {"op": "add_bond", "map_a": 4, "map_b": 5},
+                {"op": "set_bond_stereo", "map_a": 4, "map_b": 5, "stereo": "E", "map_ref_a": 3, "map_ref_b": 6},
+            ],
+            mapped,
+        )
+        assert err2 is None, err2
+        assert diag2 == []
+        assert canonical(res2) == canonical(expected_diene_e)
+
+
+@pytest.mark.parametrize(
+    "diene,ops,expected",
+    [
+        # Lower C4=C5 pi bond -> C4-C5 while preserving C2=C3 (E)
+        ("[CH3:1]/[CH:2]=[CH:3]/[CH:4]=[CH:5]/[CH3:6]", [{"op": "break_bond", "map_a": 4, "map_b": 5}], "C/C=C/CCC"),
+        # Lower C4=C5 pi bond -> C4-C5 while preserving C2=C3 (Z)
+        ("[CH3:1]/[CH:2]=[CH:3]\\[CH:4]=[CH:5]/[CH3:6]", [{"op": "break_bond", "map_a": 4, "map_b": 5}], "C/C=C\\CCC"),
+        # Raise C4=C5 -> C4#C5 (enyne) while preserving C2=C3 (E)
+        ("[CH3:1]/[CH:2]=[CH:3]/[CH:4]=[CH:5]/[CH3:6]", [{"op": "add_bond", "map_a": 4, "map_b": 5}], "C/C=C/C#CC"),
+        # Raise C4=C5 -> C4#C5 (enyne) while preserving C2=C3 (Z)
+        ("[CH3:1]/[CH:2]=[CH:3]\\[CH:4]=[CH:5]/[CH3:6]", [{"op": "add_bond", "map_a": 4, "map_b": 5}], "C/C=C\\C#CC"),
+    ],
+)
+def test_conjugated_diene_pi_bond_edit_preserves_adjacent_alkene_geometry(diene, ops, expected):
+    res, err, diag = apply_ops_with_warnings(ops, diene)
+    assert err is None, err
+    assert diag == []
+    assert canonical(res) == canonical(expected)
