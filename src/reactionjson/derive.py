@@ -35,10 +35,12 @@ Translation rules (see README for the long form):
    an existing bond is raised one ``add_bond`` per order (the ladder).
 4. Hydrogen counts that valence refilling did not already get right are set with
    ``set_explicit_h``.
-5. Stereo last, once the constitution matches: ``set_stereocenter`` (R/S, or
-   null to clear) for tetrahedral centres, tagged or not (a tag cleared by a
-   break_bond, or never drawn on the product), ``set_bond_stereo`` for alkenes (a stale E/Z is cleared by stepping
-   the bond down and up again).
+5. Stereo last, once the constitution matches: ``invert_stereocenter`` when a
+   tetrahedral centre already carries a chiral tag of the opposite configuration
+   (including relative-only centres with no CIP R/S), ``set_stereocenter`` (R/S,
+   or null to clear) when a centre has no tag or needs clearing, and
+   ``set_bond_stereo`` for alkenes (a stale E/Z is cleared by stepping the bond
+   down and up again).
 
 What v2 cannot express is flagged, never silently dropped: a tetrahedral centre
 the reactants need but that has no R/S configuration (relative-only stereo, such
@@ -70,6 +72,7 @@ from reactionjson.ops import (
     add_bond,
     add_group,
     break_bond,
+    invert_stereocenter,
     set_bond_stereo,
     set_explicit_h,
     set_formal_charge,
@@ -119,6 +122,8 @@ def apply_op(mol: Chem.Mol, op: dict[str, Any]) -> Chem.Mol:
         return set_formal_charge(mol, r("map_idx"), op["charge"])
     if name == "set_stereocenter":
         return set_stereocenter(mol, r("map_idx"), op["stereo"])
+    if name == "invert_stereocenter":
+        return invert_stereocenter(mol, r("map_idx"))
     if name == "set_bond_stereo":
         ref_a = r("map_ref_a") if op.get("map_ref_a") else None
         ref_b = r("map_ref_b") if op.get("map_ref_b") else None
@@ -520,12 +525,18 @@ def _stereo_step(emit, current: Chem.Mol, t_labels: dict, t_bond_labels: dict,
         if key in tried:
             continue
         tried.add(key)
+        if want and have:
+            emit({"op": "invert_stereocenter", "map_idx": m})
+            return True
         if have and not want:
             if t_by[m].GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
                 emit({"op": "set_stereocenter", "map_idx": m, "stereo": None})
                 return True
             continue
         if want:
+            if c_by[m].GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED:
+                emit({"op": "invert_stereocenter", "map_idx": m})
+                return True
             # Real CIP (not the map-resolved label), since that is what the op reads.
             cip = _real_cip(target, m)
             if cip:

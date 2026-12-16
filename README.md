@@ -19,15 +19,16 @@ before `derive_ops` returns.
 
 ## The vocabulary
 
-Seven operations:
+Eight operations:
 
 | op | params | effect |
 |---|---|---|
-| `break_bond` | `map_a`, `map_b` | removes one order: triple→double→single→severed |
+| `break_bond` | `map_a`, `map_b` | removes one order: triple→double→single→severed (retains single-bond tetrahedral and alkene E/Z geometry) |
 | `add_bond` | `map_a`, `map_b`, `order?` | adds one order: none→single→double→triple |
 | `add_group` | `map_idx`, `fragment_smiles` (exactly one `*`), `order?` | attaches a fragment |
 | `set_explicit_h` | `map_idx`, `n` | sets the hydrogen count on one atom |
 | `set_formal_charge` | `map_idx`, `charge` | sets the charge on one atom and refills its H to the new default valence |
+| `invert_stereocenter` | `map_idx` | flips an existing tetrahedral centre (`@` ↔ `@@`) without requiring CIP R/S |
 | `set_stereocenter` | `map_idx`, `stereo` (R/S/null) | gives a centre an absolute CIP configuration, tagged or not; null clears it |
 | `set_bond_stereo` | `map_a`, `map_b`, `stereo` (E/Z), `map_ref_a?`, `map_ref_b?` | sets alkene geometry |
 

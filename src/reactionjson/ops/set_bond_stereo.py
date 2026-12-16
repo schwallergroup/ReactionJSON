@@ -9,6 +9,10 @@ output contains the `/` and `\\` bond-direction markers.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    clear_db_frame as _clear_db_frame,
+    refresh_double_bond_dirs as _refresh_double_bond_dirs,
+)
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -94,6 +98,7 @@ def set_bond_stereo(
     # *relative to* these two reference atoms.
     new_bond.SetStereoAtoms(chosen_ref_a, chosen_ref_b)
     new_bond.SetStereo(_STEREO_MAP[stereo_norm])
+    _clear_db_frame(new_bond)
 
     new_mol = rw.GetMol()
     try:
@@ -113,7 +118,7 @@ def set_bond_stereo(
     # writes those flags from the STEREOE/STEREOZ we just set on the double
     # bond, without clobbering it. (SetBondStereoFromDirections goes the wrong
     # way — it reads directions and writes stereo, which would reset us.)
-    Chem.SetDoubleBondNeighborDirections(new_mol)
+    _refresh_double_bond_dirs(new_mol)
 
     return new_mol
 

@@ -11,6 +11,10 @@ from rdkit import Chem
 from rdkit.Chem import rdCIPLabeler
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    clear_pending_frame as _clear_pending_frame,
+    normalize_chiral_h as _normalize_chiral_h,
+)
 
 _TAGS = (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
 
@@ -45,7 +49,9 @@ def set_stereocenter(mol: Chem.Mol, idx: int, stereo) -> Chem.Mol:
         raise ValueError(f"atom index out of range: idx={idx}, num_atoms={n}")
     if stereo is None:
         rw = Chem.RWMol(mol)
-        rw.GetAtomWithIdx(idx).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        atom = rw.GetAtomWithIdx(idx)
+        atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        _clear_pending_frame(atom)
         new_mol = rw.GetMol()
         _sanitize(new_mol)
         Chem.AssignStereochemistry(new_mol, cleanIt=True, force=True)
@@ -56,7 +62,10 @@ def set_stereocenter(mol: Chem.Mol, idx: int, stereo) -> Chem.Mol:
 
     for tag in _TAGS:
         rw = Chem.RWMol(mol)
-        rw.GetAtomWithIdx(idx).SetChiralTag(tag)
+        atom = rw.GetAtomWithIdx(idx)
+        atom.SetChiralTag(tag)
+        _clear_pending_frame(atom)
+        _normalize_chiral_h(atom)
         new_mol = rw.GetMol()
         try:
             _sanitize(new_mol)

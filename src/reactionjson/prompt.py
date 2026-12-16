@@ -62,10 +62,11 @@ The executor resolves these to the correct atom indices.
 | add_group | map_idx, fragment_smiles (must contain exactly one `*`) | order (default 1) | attaches a fragment at map_idx |
 | set_explicit_h | map_idx, n | — | sets the hydrogen count on one atom |
 | set_formal_charge | map_idx, charge (integer) | — | sets the charge on one atom and refills its hydrogens |
+| invert_stereocenter | map_idx | — | flips an existing tetrahedral centre (@ ↔ @@) without needing R/S |
 | set_stereocenter | map_idx, stereo ("R"/"S"/null) | — | sets a tetrahedral centre to R or S (CIP); null clears it |
 | set_bond_stereo | map_a, map_b, stereo ("E"/"Z") | map_ref_a, map_ref_b | sets alkene geometry |
 
-There are exactly seven operations. Anything else is rejected.
+There are exactly eight operations. Anything else is rejected.
 
 **break_bond and add_bond are a ladder over bond order.** They step one order at a
 time and are the only way to change a bond. To reduce a double bond to a single bond,
@@ -166,7 +167,17 @@ the ring costs one break_bond on the single bond and two on the double bond:
 ## RULES
 
 • Each op acts on the molecule state LEFT by the previous op; order matters.
-• break_bond clears chiral tags on both endpoints when it severs a bond.
+• break_bond retains relative stereochemical geometry when a single bond is severed:
+  - At a tetrahedral stereocenter: on a quaternary center the refilled H takes the
+    vacated bond slot; on a tertiary center the vacated slot is remembered so a
+    subsequent add_group/add_bond restores the same relative bond positions (retention).
+    Breaking 2+ bonds at the same stereocenter clears its chirality.
+  - At a substituent on an E/Z double bond (e.g. vinyl cross-coupling): the refilled H
+    or subsequent add_group/add_bond occupies the vacated 2D slot, preserving cis/trans
+    geometry automatically. Breaking both substituents on the same end of the double
+    bond (or reducing the double bond itself to a single bond) clears its E/Z geometry.
+• Use invert_stereocenter after bond ops to invert or epimerize an existing stereocenter
+  (e.g. retro-SN2 or retro-Mitsunobu) — you do not need to compute R/S.
 • set_stereocenter with stereo null is idempotent — safe to call even if stereo is
   already gone.
 • Every fragment_smiles must contain exactly one `*`, the atom that bonds to map_idx.
@@ -186,26 +197,33 @@ chirality tag in the reactant you produce. Every double bond with /, \\ (E/Z) mu
 keep the same geometry. The reactant is compared atom-for-atom after canonicalisation
 — a silently-dropped @ or lost E/Z is a wrong answer.
 
-set_stereocenter takes the CIP descriptor (R or S) the centre must have **in the
-precursor**, and it is assigned against the molecule as it stands when the op runs.
-CIP priorities change when substituents change, so put every set_stereocenter **last**,
-after all bond, charge and hydrogen ops, and work out R/S on the finished precursor —
-not on the product. A centre whose configuration is only relative (cis/trans across a
-ring, e.g. 1,4-disubstituted cyclohexane) has no R/S and cannot be set this way.
+**Retention vs. inversion (prefer `invert_stereocenter` over R/S recomputation):**
+Single-bond cleavage and replacement (`break_bond`, optionally followed by `add_group`
+or `add_bond` on that atom) automatically **retains the relative 3D positions of the
+four tetrahedral bonds** — even if CIP priorities change between product and precursor.
+• If the forward reaction proceeds with **retention** at that center, you need NO stereo op.
+• If the forward reaction proceeds with **inversion** (e.g. SN2, Mitsunobu, epimerization),
+  call `invert_stereocenter(map_idx)` after the bond ops — do not manually recompute R/S.
+  This also works on relative-only ring stereocenters (e.g. cis/trans 1,4-cyclohexanes).
+
+Use `set_stereocenter` only when:
+• creating a brand-new stereocenter from a planar (`sp2`) or unassigned atom,
+• restoring chirality after breaking **two or more** bonds at the same stereocenter, or
+• clearing a stereocenter to racemic/unspecified (`stereo: null`).
+When using `set_stereocenter` with R/S, place it **last** after all bond, charge, and
+hydrogen ops, and evaluate CIP on the finished precursor — not on the product.
 
 Key traps:
-• break_bond clears chiral tags on both endpoints when it severs a bond. If one of
-  those atoms must remain a stereocenter in the reactant, end the sequence with
-  set_stereocenter on it, or avoid the op.
-• When you replace one substituent at a stereocenter with another (e.g. swapping
-  -OH for -OAc, or cutting an acetonide and putting back a free diol), the
-  anchor atom's chirality is almost always preserved in the ground truth — do
-  NOT leave it flat.
+• Breaking two bonds at the same stereocenter clears its tag (two vacancies are
+  geometrically ambiguous). If that atom must remain chiral, end with `set_stereocenter`.
 • Ring-forming / ring-breaking ops where both ring-junction atoms are stereocentres:
-  both junctions must keep their @/@@. Never strip one "for simplicity".
-• E/Z alkenes: if the product is /C=C/ or \\C=C\\, the reactant alkene must have
-  the same geometry. Use set_bond_stereo to restore it if your ops flatten the
-  bond.
+  verify both junctions have the intended configuration; use `invert_stereocenter` if one
+  epimerizes.
+• E/Z alkenes: breaking a single substituent on an E/Z double bond (and optionally
+  replacing it with add_group/add_bond) automatically retains cis/trans geometry —
+  even if CIP priorities flip. Use set_bond_stereo when forming a *new* double bond
+  (e.g. retro-Diels–Alder, add_bond raising C-C to C=C), when inverting E ↔ Z, or
+  after breaking both substituents on the same end of an alkene.
 
 Before finalising, walk the mapped product once more and confirm every @, @@, /, \\
 is still present on the corresponding atom/bond in the mental picture of your

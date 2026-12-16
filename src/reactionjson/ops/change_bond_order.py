@@ -12,6 +12,10 @@ entirely (result order 0), callers must use `break_bond` instead.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    clear_db_frame as _clear_db_frame,
+    clear_pending_frame as _clear_pending_frame,
+)
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -77,13 +81,28 @@ def change_bond_order(mol: Chem.Mol, idx_a: int, idx_b: int, delta: int) -> Chem
         )
 
     rw = Chem.RWMol(mol)
+    pt = Chem.GetPeriodicTable()
 
     # Adjust implicit-H counts on both endpoints. When increasing bond order,
     # each endpoint loses |delta| Hs; when decreasing, each gains |delta| Hs.
     # RDKit's auto-adjust on SetBondType is unreliable when atoms carry explicit
     # H counts or have noImplicit set, so we handle both paths manually.
+    # For neutral hypervalent heteroatoms (S, P, I, ... with multiple allowed
+    # neutral valences), lowering bond order can land directly on a valid lower
+    # neutral valence; blindly adding explicit H would trap the atom in a higher
+    # hypervalent state (e.g. [SH2]).
     for idx in (idx_a, idx_b):
         atom = rw.GetAtomWithIdx(idx)
+        if delta < 0 and atom.GetFormalCharge() == 0:
+            valences = list(pt.GetValenceList(atom.GetAtomicNum()))
+            if len(valences) > 1:
+                new_bond_sum = int(round(
+                    sum(b.GetBondTypeAsDouble() for b in atom.GetBonds()) + delta
+                ))
+                if new_bond_sum in valences:
+                    atom.SetNoImplicit(False)
+                    atom.SetNumExplicitHs(0)
+                    continue
         if atom.GetNumExplicitHs() > 0 or atom.GetNoImplicit():
             new_h = atom.GetNumExplicitHs() - delta
             if new_h < 0:
@@ -103,8 +122,12 @@ def change_bond_order(mol: Chem.Mol, idx_a: int, idx_b: int, delta: int) -> Chem
     # place resurrects stale E/Z after a reduce+raise round-trip.
     new_bond.SetStereo(Chem.BondStereo.STEREONONE)
     new_bond.SetBondDir(Chem.BondDir.NONE)
+    _clear_db_frame(new_bond)
     for end_idx in (idx_a, idx_b):
-        for nbr_bond in rw.GetAtomWithIdx(end_idx).GetBonds():
+        end_atom = rw.GetAtomWithIdx(end_idx)
+        if new_order > 1:
+            _clear_pending_frame(end_atom)
+        for nbr_bond in end_atom.GetBonds():
             nbr_bond.SetBondDir(Chem.BondDir.NONE)
 
     new_mol = rw.GetMol()

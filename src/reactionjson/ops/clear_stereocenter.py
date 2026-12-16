@@ -8,6 +8,7 @@ no-op. Stereochemistry elsewhere in the molecule is preserved.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import clear_pending_frame as _clear_pending_frame
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -23,7 +24,9 @@ def clear_stereocenter(mol: Chem.Mol, idx: int) -> Chem.Mol:
         raise ValueError(f"atom index out of range: idx={idx}, num_atoms={n}")
 
     rw = Chem.RWMol(mol)
-    rw.GetAtomWithIdx(idx).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    atom = rw.GetAtomWithIdx(idx)
+    atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    _clear_pending_frame(atom)
 
     new_mol = rw.GetMol()
     try:

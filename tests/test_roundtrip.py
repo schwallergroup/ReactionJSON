@@ -18,12 +18,12 @@ def canon_set(smiles):
     return frozenset(out)
 
 
-def test_vocabulary_is_seven_ops():
-    assert len(OPS) == 7
+def test_vocabulary_is_eight_ops():
+    assert len(OPS) == 8
+    assert "invert_stereocenter" in OPS
     assert "change_atom" not in OPS       # retired: not a reaction
     assert "change_bond_order" not in OPS  # retired: subsumed by the ladder
     assert "remove_group" not in OPS       # retired: discarded a precursor
-    assert "invert_stereocenter" not in OPS  # retired: set_stereocenter, opposite R/S
     assert "clear_stereocenter" not in OPS   # retired: set_stereocenter, stereo=null
 
 
@@ -86,8 +86,15 @@ def test_retired_ops_are_rejected_by_name():
     "[CH3:1][N+:2]([CH3:3])([CH3:4])[CH3:5]>>[CH3:1][N:2]([CH3:3])[CH3:4].[CH3:5]I",
     # product drawn without stereo, precursor has it: set_stereocenter
     "[CH3:1][CH:2]([NH2:3])[C:4](=[O:5])[O:6][CH3:7]>>[CH3:1][C@H:2]([NH2:3])[C:4](=[O:5])[OH:6].[CH3:7]O",
-    # a severed bond at a stereocentre clears its tag; set_stereocenter restores it
+    # inversion at a stereocentre: invert_stereocenter
     "[CH3:1][C@H:2]([NH:3][CH3:8])[CH2:4][CH3:5]>>[CH3:1][C@@H:2]([NH2:3])[CH2:4][CH3:5].[CH3:8]I",
+    # relative-only ring stereochemistry (no CIP R/S): cis <-> trans 1,4-dimethylcyclohexane
+    "[CH3:1][C@H:2]1[CH2:3][CH2:4][C@@H:5]([CH3:6])[CH2:7][CH2:8]1>>[CH3:1][C@@H:2]1[CH2:3][CH2:4][C@@H:5]([CH3:6])[CH2:7][CH2:8]1",
+    # SN2-like substitution with retention (zero stereo ops needed) and inversion (invert_stereocenter)
+    "[CH3:1][C@H:2]([NH2:3])[CH2:4][CH3:5]>>[CH3:1][C@H:2]([OH:6])[CH2:4][CH3:5].[NH3:3]",
+    "[CH3:1][C@H:2]([NH2:3])[CH2:4][CH3:5]>>[CH3:1][C@@H:2]([OH:6])[CH2:4][CH3:5].[NH3:3]",
+    # Vinyl substitution with E/Z retention (zero set_bond_stereo ops needed)
+    "[CH3:1]/[CH:2]=[CH:3]/[CH3:4]>>[CH3:1]/[CH:2]=[CH:3]/[Br:5].[CH4:4]",
 ])
 def test_derive_then_apply_round_trips(reaction):
     product, reactants = reaction.split(">>")
@@ -152,9 +159,43 @@ def test_set_stereocenter_label_matches_the_written_smiles():
 
 
 def test_retired_stereo_ops_name_their_replacement():
-    out, err = apply_ops([{"op": "invert_stereocenter", "map_idx": 2}],
+    out, err = apply_ops([{"op": "clear_stereocenter", "map_idx": 2}],
                          "[CH3:1][C@@H:2]([NH2:3])[C:4](=[O:5])[OH:6]")
     assert out is None and "set_stereocenter" in err
+
+
+def test_invert_stereocenter_in_v2_and_preserves_kekule():
+    # Invert a stereocentre, then open an aromatic ring in the same sequence:
+    # invert_stereocenter must not re-aromatize the kekulized molecule.
+    mapped = "[C@H:1]([CH3:2])([OH:3])[c:4]1[cH:5][cH:6][cH:7][cH:8][cH:9]1"
+    ops = [
+        {"op": "invert_stereocenter", "map_idx": 1},
+        {"op": "break_bond", "map_a": 4, "map_b": 5},
+    ]
+    out, err = apply_ops(ops, mapped)
+    assert err is None, err
+    assert Chem.MolFromSmiles(out) is not None
+
+
+def test_derive_uses_retention_and_invert_stereocenter():
+    # Retention: break C2-N3 + add *O keeps exact 3D configuration without any stereo op
+    ops_ret = derive_ops(
+        "[CH3:1][C@H:2]([NH2:3])[CH2:4][CH3:5]>>[CH3:1][C@H:2]([OH:6])[CH2:4][CH3:5].[NH3:3]"
+    )
+    assert all(o["op"] not in ("set_stereocenter", "invert_stereocenter") for o in ops_ret)
+
+    # Inversion: uses invert_stereocenter instead of set_stereocenter
+    ops_inv = derive_ops(
+        "[CH3:1][C@H:2]([NH2:3])[CH2:4][CH3:5]>>[CH3:1][C@@H:2]([OH:6])[CH2:4][CH3:5].[NH3:3]"
+    )
+    assert any(o["op"] == "invert_stereocenter" and o["map_idx"] == 2 for o in ops_inv)
+    assert all(o["op"] != "set_stereocenter" for o in ops_inv)
+
+    # Vinyl substitution with E retention needs no set_bond_stereo op
+    ops_vinyl = derive_ops(
+        "[CH3:1]/[CH:2]=[CH:3]/[CH3:4]>>[CH3:1]/[CH:2]=[CH:3]/[Br:5].[CH4:4]"
+    )
+    assert all(o["op"] != "set_bond_stereo" for o in ops_vinyl)
 
 
 def test_prompt_op_table_matches_the_vocabulary():

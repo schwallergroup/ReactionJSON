@@ -34,12 +34,14 @@ __all__ = [
 ]
 
 
-#: The op names the LLM is shown under vocabulary="v2". Seven primitives, with
+#: The op names the LLM is shown under vocabulary="v2". Eight primitives, with
 #: break_bond/add_bond acting as a bond-order ladder that subsumes
 #: change_bond_order. add_group is kept: it already preserves explicit map tags
 #: in the fragment SMILES, so a later add_bond can reference the atoms it
-#: introduced. set_stereocenter (R/S, or null to clear) is the one tetrahedral
-#: stereo op: it subsumes invert_stereocenter and clear_stereocenter.
+#: introduced. invert_stereocenter flips an existing tetrahedral tag (@ <-> @@)
+#: without requiring CIP R/S calculation (paired with geometric retention across
+#: break_bond), while set_stereocenter (R/S, or null to clear) handles newly
+#: created stereocenters and clearing to racemic.
 VOCABULARY_V2 = frozenset({
     "break_bond",
     "add_bond",
@@ -48,6 +50,7 @@ VOCABULARY_V2 = frozenset({
     "set_bond_stereo",
     "set_formal_charge",
     "set_stereocenter",
+    "invert_stereocenter",
 })
 
 #: Retained only so historical plans, caches and rendered routes still replay:
@@ -57,7 +60,6 @@ VOCABULARY_V1_ONLY = frozenset({
     "change_bond_order",   # subsumed by the add_bond/break_bond ladder
     "remove_group",        # discarded the detached fragment instead of keeping it
     "change_atom",         # element transmutation is not a reaction
-    "invert_stereocenter", # subsumed by set_stereocenter (the opposite R/S)
     "clear_stereocenter",  # subsumed by set_stereocenter with stereo=null
 })
 

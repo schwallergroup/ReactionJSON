@@ -1,9 +1,17 @@
 """Atomic op: break_bond.
 
 Breaks a single (sigma) bond between two atoms. The freed valence on each
-endpoint is filled with implicit hydrogens via re-sanitization. If the broken
-bond was part of a stereocenter's definition, the chiral tag on the two
-endpoints is cleared; stereo elsewhere in the molecule is preserved.
+endpoint is filled with implicit hydrogens via re-sanitization. Tetrahedral
+stereocenters retain their 3D bond geometry across single-bond cleavage: on a
+quaternary center the refilled hydrogen occupies the vacated bond slot; on a
+tertiary center the vacated slot is remembered so a subsequent ``add_group`` or
+``add_bond`` restores the original relative bond positions. Breaking a second
+bond at the same stereocenter clears its chirality; stereo elsewhere in the
+molecule is preserved. Likewise, severing a single substituent bond attached to
+an E/Z double bond retains its 2D cis/trans geometry (either via the refilled
+hydrogen on a trisubstituted/tetrasubstituted end, or by remembering the vacated
+slot for a subsequent ``add_group`` / ``add_bond``); breaking both substituents
+on the same end of the double bond clears its E/Z geometry.
 
 Semantics (v2): break_bond removes the HIGHEST bond component, one call at a
 time — triple -> double -> single -> severed. This mirrors how a bond is
@@ -24,6 +32,12 @@ a v1 caller gets the same error it always got.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    apply_post_break_db_frames as _apply_post_break_db_frames,
+    apply_post_break_frames as _apply_post_break_frames,
+    capture_pre_break_db_frames as _capture_pre_break_db_frames,
+    capture_pre_break_frames as _capture_pre_break_frames,
+)
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -68,17 +82,23 @@ def break_bond(mol: Chem.Mol, idx_a: int, idx_b: int) -> Chem.Mol:
         from reactionjson.ops.change_bond_order import change_bond_order
         return change_bond_order(mol, idx_a, idx_b, -1)
 
+    captured_frames = _capture_pre_break_frames(mol, idx_a, idx_b)
+    captured_db_frames = _capture_pre_break_db_frames(mol, idx_a, idx_b)
+
     rw = Chem.RWMol(mol)
 
     # Clear any explicit H counts that were previously locked in: after
-    # removing a bond, RDKit will not automatically bump implicit H unless the
-    # atom's explicit-H count is "unset" in the sense of needing a recompute.
-    # We zero out the noImplicit flag so the sanitizer refills H counts.
+    # removing a bond, RDKit will not automatically recompute normal-valence
+    # implicit Hs cleanly if stale explicit Hs remain (for example on a
+    # hypervalent heteroatom like S in a sulfoxide, leaving explicit H=1 forces
+    # RDKit to pad up to valence-4 [SH2] instead of valence-2 -S-).
     for idx in (idx_a, idx_b):
         atom = rw.GetAtomWithIdx(idx)
         atom.SetNoImplicit(False)
-        # Clear chirality on endpoints: once the bond is gone, the original
-        # CIP ordering used to assign @/@@ is no longer valid.
+        atom.SetNumExplicitHs(0)
+        # Reset live tag before bond removal; _apply_post_break_frames below
+        # restores geometric retention (quaternary -> tertiary) or records the
+        # vacated tetrahedral slot for a subsequent add_group / add_bond.
         atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
 
     rw.RemoveBond(idx_a, idx_b)
@@ -91,10 +111,10 @@ def break_bond(mol: Chem.Mol, idx_a: int, idx_b: int) -> Chem.Mol:
             f"break_bond({idx_a}, {idx_b}) produced an invalid molecule: {exc}"
         ) from exc
 
-    # SanitizeMol alone does NOT re-perceive stereochemistry: the stereo
-    # property cache carries over from the input, so FindMolChiralCenters will
-    # still report the endpoints as stereocenters even though we cleared their
-    # ChiralTag. Force a fresh pass.
+    _apply_post_break_frames(new_mol, captured_frames)
+    _apply_post_break_db_frames(new_mol, captured_db_frames)
+
+    # SanitizeMol alone does NOT re-perceive stereochemistry; force a fresh pass.
     Chem.AssignStereochemistry(new_mol, cleanIt=True, force=True)
 
     return new_mol
