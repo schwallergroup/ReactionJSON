@@ -28,10 +28,11 @@ def parse(smiles: str, *, sanitize: bool = True) -> Chem.Mol:
 
 
 def strip_maps(mol: Chem.Mol) -> Chem.Mol:
-    """Copy of ``mol`` with every atom-map number cleared."""
+    """Copy of ``mol`` with every atom-map number cleared and achiral stereo cleaned."""
     out = Chem.Mol(mol)
     for atom in out.GetAtoms():
         atom.SetAtomMapNum(0)
+    Chem.AssignStereochemistry(out, cleanIt=True, force=True)
     return out
 
 

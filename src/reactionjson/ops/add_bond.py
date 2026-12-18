@@ -15,6 +15,10 @@ present — so no sequence that worked before can change behaviour.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    restore_db_frame_on_attach as _restore_db_frame_on_attach,
+    restore_frame_on_attach as _restore_frame_on_attach,
+)
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -104,6 +108,11 @@ def add_bond(mol: Chem.Mol, idx_a: int, idx_b: int, order: int = 1) -> Chem.Mol:
             f"add_bond({idx_a}, {idx_b}, order={order}) produced an invalid "
             f"molecule: {exc}"
         ) from exc
+
+    _restore_frame_on_attach(new_mol, idx_a, idx_b, order)
+    _restore_frame_on_attach(new_mol, idx_b, idx_a, order)
+    _restore_db_frame_on_attach(new_mol, idx_a, idx_b, order)
+    _restore_db_frame_on_attach(new_mol, idx_b, idx_a, order)
 
     # SanitizeMol does not re-perceive stereochemistry; the new bond may
     # create or destroy a stereocenter elsewhere, so force a fresh pass.

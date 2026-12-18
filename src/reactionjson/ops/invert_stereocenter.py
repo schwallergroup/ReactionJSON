@@ -9,6 +9,7 @@ chirality is out of scope for this op.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import normalize_chiral_h as _normalize_chiral_h
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -48,7 +49,9 @@ def invert_stereocenter(mol: Chem.Mol, idx: int) -> Chem.Mol:
         )
 
     rw = Chem.RWMol(mol)
-    rw.GetAtomWithIdx(idx).SetChiralTag(_FLIP[tag])
+    atom = rw.GetAtomWithIdx(idx)
+    atom.SetChiralTag(_FLIP[tag])
+    _normalize_chiral_h(atom)
 
     new_mol = rw.GetMol()
     try:
@@ -58,18 +61,9 @@ def invert_stereocenter(mol: Chem.Mol, idx: int) -> Chem.Mol:
             f"invert_stereocenter({idx}) produced an invalid molecule: {exc}"
         ) from exc
 
-    # The CW/CCW tag is relative to the neighbor order in the current SMILES
-    # traversal; after flipping, round-trip through canonical SMILES so the
-    # tag is re-normalized against the canonical atom ordering.
-    canon = Chem.MolToSmiles(new_mol)
-    new_mol = Chem.MolFromSmiles(canon)
-    if new_mol is None:
-        raise ValueError(
-            f"invert_stereocenter({idx}): canonical round-trip failed for {canon!r}"
-        )
-
     # SanitizeMol does NOT re-perceive stereochemistry; force a fresh pass so
-    # that CIP labels (R/S) on FindMolChiralCenters reflect the inversion.
+    # that CIP labels (R/S) on FindMolChiralCenters reflect the inversion while
+    # preserving Kekulé form, atom indices, and pending stereo frames elsewhere.
     Chem.AssignStereochemistry(new_mol, cleanIt=True, force=True)
 
     return new_mol

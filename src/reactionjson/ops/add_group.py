@@ -10,6 +10,10 @@ new bond.
 from rdkit import Chem
 
 from reactionjson.ops._sanitize import sanitize as _sanitize
+from reactionjson.ops._stereo import (
+    restore_db_frame_on_attach as _restore_db_frame_on_attach,
+    restore_frame_on_attach as _restore_frame_on_attach,
+)
 from rdkit.Chem import AllChem  # noqa: F401 - available per the op spec
 
 
@@ -26,18 +30,19 @@ _ANCHOR_TAG = 999  # atom-map sentinel used to track the fragment's anchor
                    # atom indices).
 
 
-def _radical_electrons(mol: Chem.Mol) -> int:
-    return sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
-
-
 def add_group(
-    mol: Chem.Mol, idx: int, fragment_smiles: str, order: int = 1
+    mol: Chem.Mol, idx: int, fragment_smiles: str, order: int | None = None
 ) -> Chem.Mol:
     """Attach a SMILES fragment to atom idx of mol.
 
     The fragment must contain exactly one `*` atom marking the attachment
     point. The atom bonded to `*` in the fragment becomes bonded to atom idx
     in the output; the `*` itself is removed.
+
+    If `order` is omitted (None), the attachment bond order is inferred from
+    the bond to `*` in `fragment_smiles` (`*` -> 1, `*=` -> 2, `*#` -> 3). If
+    `order` is given explicitly and disagrees with a multiple bond (`*=` / `*#`)
+    written in the fragment, ValueError is raised.
 
     Returns a new sanitized Mol (input is not mutated).
 
@@ -46,7 +51,8 @@ def add_group(
     close a ring onto it). Such map numbers must not already exist in `mol`.
 
     Raises ValueError if:
-        - order is not in {1, 2, 3}
+        - order is not None and not in {1, 2, 3}
+        - explicit order disagrees with a multiple bond (`*=`, `*#`) in the fragment
         - idx is out of range
         - fragment_smiles does not parse
         - the fragment has 0 or > 1 `*` atoms
@@ -54,9 +60,8 @@ def add_group(
         - a fragment map number collides with one already in `mol`, or uses the
           reserved internal sentinel
         - the resulting molecule fails sanitization (valence violation)
-        - the attachment leaves an unpaired electron the input did not have
     """
-    if order not in _ORDER_MAP:
+    if order is not None and order not in _ORDER_MAP:
         raise ValueError(f"order must be 1, 2, or 3; got {order!r}")
 
     n = mol.GetNumAtoms()
@@ -81,6 +86,17 @@ def add_group(
             f"in {fragment_smiles!r}"
         )
 
+    anchor_frag_idx = dummy_neighbors[0].GetIdx()
+    dummy_bond = frag.GetBondBetweenAtoms(dummy.GetIdx(), anchor_frag_idx)
+    frag_order = _ORDER_TO_INT.get(dummy_bond.GetBondType(), 1) if dummy_bond else 1
+    if order is None:
+        order = frag_order
+    elif frag_order > 1 and order != frag_order:
+        raise ValueError(
+            f"fragment {fragment_smiles!r} specifies bond order {frag_order} to '*', "
+            f"which disagrees with explicit order={order}"
+        )
+
     # Explicit map numbers in the fragment are preserved (so later ops can
     # reference introduced atoms). A fragment map number may legitimately equal
     # one already in `mol` — existing route_ops plans reuse product map numbers on
@@ -90,10 +106,9 @@ def add_group(
     # NON-ANCHOR atom carrying the internal sentinel, which would break the
     # anchor-finding below (the anchor's own map is saved/restored, so it may
     # carry any value, as historical `*[C:999](C)C`-style fragments do).
-    anchor_idx = dummy_neighbors[0].GetIdx()
     non_anchor_maps = [
         a.GetAtomMapNum() for a in frag.GetAtoms()
-        if a.GetAtomMapNum() > 0 and a.GetIdx() != anchor_idx
+        if a.GetAtomMapNum() > 0 and a.GetIdx() != anchor_frag_idx
     ]
     if _ANCHOR_TAG in non_anchor_maps:
         raise ValueError(
@@ -108,7 +123,6 @@ def add_group(
     # sentinel has served its purpose (route_ops relies on this for map
     # propagation across add_group calls).
     frag_rw = Chem.RWMol(frag)
-    anchor_frag_idx = dummy_neighbors[0].GetIdx()
     original_anchor_map = frag_rw.GetAtomWithIdx(anchor_frag_idx).GetAtomMapNum()
     frag_rw.GetAtomWithIdx(anchor_frag_idx).SetAtomMapNum(_ANCHOR_TAG)
 
@@ -148,8 +162,6 @@ def add_group(
     elif n_expl > 0:
         main_atom.SetNumExplicitHs(0)
 
-    dummy_bond = frag.GetBondBetweenAtoms(dummy.GetIdx(), anchor_frag_idx)
-    frag_order = _ORDER_TO_INT.get(dummy_bond.GetBondType(), 1) if dummy_bond else 1
     anchor_delta = order - frag_order
     if anchor_delta > 0:
         anchor_atom = rw.GetAtomWithIdx(anchor_combined_idx)
@@ -164,6 +176,10 @@ def add_group(
     # the anchor's new bond survives intact.
     rw.AddBond(idx, anchor_combined_idx, _ORDER_MAP[order])
     rw.RemoveAtom(dummy_combined_idx)
+    if dummy_combined_idx < anchor_combined_idx:
+        anchor_combined_idx -= 1
+    if dummy_combined_idx < idx:
+        idx -= 1
 
     new_mol = rw.GetMol()
     try:
@@ -174,22 +190,8 @@ def add_group(
             f"produced an invalid molecule: {exc}"
         ) from exc
 
-    # Sanitization accepts an unpaired electron, so a fragment one hydrogen short
-    # sails through and the caller gets a radical where it asked for a group. The
-    # usual cause is a bracket atom written with a map number but no hydrogen
-    # count: `[C:36]` is a carbon with no implicit hydrogens, so `*[C:36](C)C`
-    # attaches an isopropyl radical rather than an isopropyl group. Nothing
-    # downstream can tell the difference — the SMILES parses and looks plausible —
-    # so it has to be caught here, where the fragment that caused it is in hand.
-    gained = _radical_electrons(new_mol) - _radical_electrons(mol)
-    if gained > 0:
-        raise ValueError(
-            f"add_group(idx={idx}, {fragment_smiles!r}, order={order}) produced a "
-            f"molecule with {gained} unpaired electron(s). A bracket atom carries "
-            f"only the hydrogens written inside it, so '[C:36]' means a carbon with "
-            f"none: write '[CH:36]' when the atom keeps a hydrogen, or drop the "
-            f"brackets and let them be implicit."
-        )
+    _restore_frame_on_attach(new_mol, idx, anchor_combined_idx, order)
+    _restore_db_frame_on_attach(new_mol, idx, anchor_combined_idx, order)
 
     Chem.AssignStereochemistry(new_mol, cleanIt=True, force=True)
     return new_mol
@@ -326,21 +328,20 @@ if __name__ == "__main__":
             out = add_group(m, 0, "*[CH3]", order=2)
             self.assertEqual(_canon(out), _canon(_smi("C=CCO")))
 
-        # 13e. A bracket anchor with no hydrogen count attaches a radical, not
-        #      a group. `[C:36]` is a carbon with no implicit hydrogens, so the
-        #      isopropyl here arrives an electron short; it sanitizes cleanly and
-        #      used to be returned as if correct.
-        def test_bracket_anchor_without_hydrogens_rejected(self):
+        # 13e. A bracket anchor without an explicit H count is allowed at the
+        #      op level (so multi-step ring closures and intentional radicals
+        #      can proceed); unintended radicals are flagged as warnings by the
+        #      executor at finalization.
+        def test_bracket_anchor_without_hydrogens_allowed_as_radical(self):
             m = _smi("CCO")
-            with self.assertRaises(ValueError) as cm:
-                add_group(m, 0, "*[C:36](C)C")
-            self.assertIn("unpaired electron", str(cm.exception))
+            out = add_group(m, 0, "*[C:36](C)C")
+            self.assertEqual(sum(a.GetNumRadicalElectrons() for a in out.GetAtoms()), 1)
 
-        # 13f. The same fragment with the hydrogen written is accepted.
+        # 13f. The same fragment with the hydrogen written has 0 radicals.
         def test_bracket_anchor_with_hydrogen_accepted(self):
             m = _smi("CCO")
             out = add_group(m, 0, "*[CH:36](C)C")
-            self.assertEqual(_radical_electrons(out), 0)
+            self.assertEqual(sum(a.GetNumRadicalElectrons() for a in out.GetAtoms()), 0)
             # the fragment's map number is preserved by design, so compare
             # the structure with the labels taken off
             bare = Chem.Mol(out)
